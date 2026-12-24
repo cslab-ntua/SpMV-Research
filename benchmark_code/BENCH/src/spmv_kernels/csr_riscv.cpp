@@ -291,86 +291,51 @@ void subkernel_csr_vector_riscv_bulk(CSR * restrict csr, ValueType * restrict x,
 	int maxNaiveComputations = 5000;
 	int naiveComputationsCounter = 0;
 
-	ValueType sum;
-	long i, j;
-	long j_s, j_e; // Column Start, Column End
-
 	/* Get the max vector length */
-	long maxVectorLength = __riscv_vsetvl_e64m1(0x7FFFFFFF);
+	long maxVectorLength = __riscv_vsetvlmax_e64m1();
 
-	/* Iterate through rows from start to see current step end */
-	long currentRow = i_s;
+	/* Iterate through rows from start to end */
 	long rowStart = i_s, rowEnd = i_e;
-	long nnz = 0;
-	long rowsToCompute = 0;
 
-	/* While givenVectorLength is less than the maxVectorLength (architecture specific), add more rows to the vector */
+	/* Pack consecutive rows whose combined nnz fits within maxVectorLength */
 	while (rowStart < rowEnd) {
-		/* Find start and end of current computation part */
-		while (nnz < maxVectorLength || currentRow < rowEnd) {
-			j_s = csr->row_ptr[rowStart];
-			j_e = csr->row_ptr[currentRow + 1];
+		long j_s = csr->row_ptr[rowStart];
+		long currentRow = rowStart;
+		long nnz = 0;
 
-			if (j_s == j_e) {
-				currentRow++;
-				continue;
+		while (currentRow < rowEnd) {
+			long next_nnz = csr->row_ptr[currentRow + 1] - j_s;
+			if (next_nnz > maxVectorLength) {
+				break;
 			}
-
-			nnz = j_e - j_s;
-
-			if (nnz >= maxVectorLength) {
-				/* Check if we should calculate using the naive method instead */
-				rowsToCompute = currentRow - rowStart;
-
-				if (rowsToCompute == 1) {
-					/* Non zeroes per row already filled with one row, use naive method instead */					
-					if (naiveComputationsCounter >= maxNaiveComputations) {
-						subkernel_csr_vector_riscv(csr, x, y, rowStart, rowEnd);
-						return;
-					}
-					else {
-						subkernel_csr_vector_riscv(csr, x, y, rowStart, rowStart+1);
-						naiveComputationsCounter++;
-						rowStart++;
-						currentRow++;
-						continue;
-					}
-				}
-				/* If we ended up here, that means that we can "efficiently" execute using the other method, meaning that
-					multiple rows should be loaded and that we have found our start and end row indices. */
-				else {
-					break;
-				}
-			}
-
-			/* We haven't filled the rows yet */
+			nnz = next_nnz;
 			currentRow++;
 		}
 
-		/* I have found that the current j_e - j_s difference is larger than my 
-			maxVectorLength, so the endRow of the comp part should be one less than than the currentRow.
-			Basically I am doing a mini-kernel between rows i_s=rowStart and i_e=currentRow-1.
-		*/
-
-		if (currentRow > rowEnd) {
-			currentRow = rowEnd;
-		}
-		/* Actually Execute Kernel */
-		currentRow -= 1;
-	
-		if (rowStart == currentRow) {
-			break;
+		if (currentRow == rowStart) {
+			/* Single row exceeds maxVectorLength, use naive method instead */
+			if (naiveComputationsCounter >= maxNaiveComputations) {
+				subkernel_csr_vector_riscv(csr, x, y, rowStart, rowEnd);
+				return;
+			}
+			subkernel_csr_vector_riscv(csr, x, y, rowStart, rowStart + 1);
+			naiveComputationsCounter++;
+			rowStart++;
+			continue;
 		}
 
-		j_s = csr->row_ptr[rowStart];
-		j_e = csr->row_ptr[currentRow + 1];
-		
-		nnz = j_e - j_s;
+		if (nnz == 0) {
+			for (long i_sum = rowStart; i_sum < currentRow; i_sum++) {
+				y[i_sum] = 0.0;
+			}
+			rowStart = currentRow;
+			continue;
+		}
 
 		long givenVectorLength = __riscv_vsetvl_e64m1(nnz);
 		if (givenVectorLength != nnz) {
-			/* Create a fail-safe for this one as well. Basically make it run the naive vectorization version */
-			subkernel_csr_vector_riscv(csr, x, y, rowStart, currentRow - 1);
+			/* Fail-safe: fall back to naive vectorization for [rowStart, currentRow) */
+			subkernel_csr_vector_riscv(csr, x, y, rowStart, currentRow);
 			rowStart = currentRow;
 			continue;
 		}
@@ -386,10 +351,10 @@ void subkernel_csr_vector_riscv_bulk(CSR * restrict csr, ValueType * restrict x,
 		/* Debug: store vx to array and print contents */
 		vfloat64m1_t vprod = __riscv_vfmul_vv_f64m1(va, vx, givenVectorLength);
 
-		/* Loop through rows again. Should keep in an array the number of elements per row to handle the shifts */
-		long currentNnz = 0;
+		/* Loop through rows in [rowStart, currentRow) and reduce each row's slice */
+		long remaining = givenVectorLength;
 		for (long i_sum = rowStart; i_sum < currentRow; i_sum++) {
-			currentNnz = csr->row_ptr[i_sum + 1] - csr->row_ptr[i_sum];
+			long currentNnz = csr->row_ptr[i_sum + 1] - csr->row_ptr[i_sum];
 
 			#ifndef BULK_VECTOR_STORE
 				if (currentNnz == 0) {
@@ -401,8 +366,11 @@ void subkernel_csr_vector_riscv_bulk(CSR * restrict csr, ValueType * restrict x,
 				sum = __riscv_vfredusum_vs_f64m1_f64m1(vprod, sum, currentNnz);
 				y[i_sum] = __riscv_vfmv_f_s_f64m1_f64(sum);
 
-				/* Shift positions using slidedown */
-				vprod = __riscv_vslidedown_vx_f64m1(vprod, currentNnz, givenVectorLength);
+				/* Shift remaining active elements into lanes [0 .. remaining - 1] */
+				remaining -= currentNnz;
+				if (remaining > 0) {
+					vprod = __riscv_vslidedown_vx_f64m1(vprod, currentNnz, remaining);
+				}
 			#else
 
 			#endif
